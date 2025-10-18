@@ -6,10 +6,11 @@ from utils.host_ssim import SSIM
 from depthai_nodes.node import ApplyColormap
 import cv2
 import numpy as np
+from time import perf_counter
 
 
 RESOLUTION_SIZE = (640, 640)
-BBOX_COORDINATES = [[250, 250], [300, 300]]
+BBOX_COORDINATES = [[290, 290], [300, 300]]
 
 _, args = initialize_argparser()
 
@@ -18,9 +19,11 @@ device = dai.Device(dai.DeviceInfo(args.device)) if args.device else dai.Device(
 with dai.Pipeline(device) as pipeline:
     mono_left = pipeline.create(dai.node.Camera).build(dai.CameraBoardSocket.CAM_B)
     mono_right = pipeline.create(dai.node.Camera).build(dai.CameraBoardSocket.CAM_C)
+    color_camera = pipeline.create(dai.node.Camera).build(dai.CameraBoardSocket.CAM_A)
 
-    left = mono_left.requestOutput(size=RESOLUTION_SIZE, type=dai.ImgFrame.Type.NV12, fps=30)
-    right = mono_right.requestOutput(size=RESOLUTION_SIZE, type=dai.ImgFrame.Type.NV12, fps=30)
+    left = mono_left.requestOutput(size=RESOLUTION_SIZE, type=dai.ImgFrame.Type.NV12, fps=20)
+    right = mono_right.requestOutput(size=RESOLUTION_SIZE, type=dai.ImgFrame.Type.NV12, fps=20)
+    rgb = color_camera.requestOutput(size=RESOLUTION_SIZE, type=dai.ImgFrame.Type.NV12, fps=20)
 
     cams = device.getConnectedCameras()
     depth_enabled = (
@@ -75,23 +78,41 @@ with dai.Pipeline(device) as pipeline:
 
     print("Pipeline created.")
 
+    sync = pipeline.create(dai.node.Sync)
+    sync.setRunOnHost(True) # Can also run on device
+    stereo.depth.link(sync.inputs["depth"])
+    stereo.disparity.link(sync.inputs["disparity"])
+    rgb.link(sync.inputs["rgb"])
+
     depthQueue = stereo.depth.createOutputQueue()
     disparityQueue = stereo.disparity.createOutputQueue()
+    rgbQueue = rgb.createOutputQueue()
+    syncQueue = sync.out.createOutputQueue()
 
     pipeline.start()
     
+    prev_time = perf_counter()
     while pipeline.isRunning():
-        disparityIn = disparityQueue.get()
-        depthIn = depthQueue.get()
+        messageGroup : dai.MessageGroup = syncQueue.get()
+        cvDisparity = messageGroup["disparity"].getCvFrame()
+        cvDepthIn = messageGroup["depth"].getCvFrame()
+        cvRgb = messageGroup["rgb"].getCvFrame()
 
-        cvFrame = disparityIn.getCvFrame()
-        cvDepthIn = depthIn.getCvFrame()
         distance = np.median(cvDepthIn[BBOX_COORDINATES[0][0]:BBOX_COORDINATES[1][0], BBOX_COORDINATES[0][1]:BBOX_COORDINATES[1][1]])
-        normalized_frame = (cvFrame - cvFrame.min()) / (cvFrame.max() - cvFrame.min())
+        normalized_frame = (cvDisparity - cvDisparity.min()) / (cvDisparity.max() - cvDisparity.min())
         normalized_frame = cv2.putText(normalized_frame, str(distance), (300, 300), 0, 1, (255, 0, 0))
         normalized_frame = cv2.rectangle(normalized_frame, BBOX_COORDINATES[0], BBOX_COORDINATES[1], (255, 0, 0))
+        normalized_frame_rgb = cv2.cvtColor(normalized_frame.astype(np.float32), cv2.COLOR_GRAY2BGR).astype(np.uint8)
+
+        merged_frame = cv2.addWeighted(normalized_frame_rgb, 0.5, cvRgb, 0.5, 0)
+
+        cv2.imshow("Merged", merged_frame)
         cv2.imshow("disparity", normalized_frame)
+        cv2.imshow("RGB", cvRgb)
         key = cv2.waitKey(1)
         if key == ord("q"):
             print("Got q key from the remote connection!")
             break
+        cur_time = perf_counter()
+        print("FPS:", 1 / (cur_time - prev_time))
+        prev_time = cur_time
